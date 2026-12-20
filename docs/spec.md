@@ -1,7 +1,7 @@
 # esther v1 — specification
 
 Status: **agreed; being built** (M0–M4 merged; M5a, the library side of M5,
-in review; §11). The v0 line
+in review; M5b, live robustness, proposed in §6.7 for review; §11). The v0 line
 (single-state model, hand-set parameters, SLSQP, MQTT service) is preserved at
 tag `v0-legacy`; the unmerged dev line ends at `v0.4.0_dev9`. v1 is a rewrite in
 the same repository, not an increment.
@@ -84,7 +84,8 @@ thermal model that learns its parameters from the house's own history**.
 - **F4.** Validate a fit by multi-step simulation on held-out data and report
   the metrics in §6.5; refuse a fit that fails the acceptance gate.
 - **F5.** Estimate the current state, including unmeasured states (building
-  mass, tank layers), from live measurements (§6.6).
+  mass, tank layers), from whatever live measurements are present, with an
+  uncertainty that says how much they told it (§6.6, §6.7).
 - **F6.** Forecast exogenous inputs over the horizon (§7).
 - **F7.** Solve the planning problem (§8) and return a Plan.
 - **F8.** Translate the Plan's first step(s) into per-actuator commands (§8.7).
@@ -113,6 +114,12 @@ thermal model that learns its parameters from the house's own history**.
   boundary and in configuration.
 - **N5.** Every public function has a test; every model component has a test
   that recovers known parameters from data it simulated itself (§10.1).
+- **N6.** **Live, an input degrades a plan; it does not stop it.** A missing,
+  stale or implausible measurement, input or forecast makes the estimate or
+  the forecast less certain, and the plan says so. What stops a plan is the
+  estimate itself: too uncertain to plan on, or inconsistent with the
+  measurements (§6.7, §8.8). Identification is the opposite and stays strict
+  (§6.1): a fit never sees invented data.
 
 ---
 
@@ -276,7 +283,8 @@ As built in M3:
 - The filter takes the measurements one at a time (R is diagonal; same
   posterior, same likelihood), and runs only the segments still going at
   each step. A **missing measurement** is skipped at its step and does not
-  end the segment (§6.1); missing inputs still do.
+  end the segment (§6.1); missing inputs still do. That is identification;
+  live, nothing ends a run (§6.7).
 
 ### 4.4 Composition
 
@@ -739,11 +747,109 @@ As built in M2 (`esther.identify.validate`):
 
 ### 6.6 Online state estimation
 
-The same Kalman filter, run forward on live measurements at the identification
-resolution, gives the state estimate (including unmeasured mass and tank
-nodes) at plan time. Parameters are not estimated online in v1: joint state and
-parameter estimation drifts quietly and is hard to audit. Re-fitting (G2) is a
-scheduled batch job — weekly by default — through the acceptance gate.
+The same model and filter, run forward on live measurements at the
+identification resolution, gives the state estimate (including unmeasured
+mass and tank nodes) at plan time. Parameters are not estimated online in v1:
+joint state and parameter estimation drifts quietly and is hard to audit.
+Re-fitting (G2) is a scheduled batch job — weekly by default — through the
+acceptance gate.
+
+Live estimation is **not** identification run on a short window. The two
+want opposite things from bad data: a fit must not learn from a guess, so
+§6.1 ends a segment at a gap; a controller must still act, so it needs the
+best estimate from what arrived and an honest measure of how good that is.
+§6.7 is how.
+
+### 6.7 Live operation: degrade, do not refuse
+
+*Proposed (M5b).* Why: M5a's live estimate (§9.2, as built) is the
+identification filter over a window, segmented as the fit segments. On the
+reference plant's shadow that made every input a single point of failure.
+One silent room thermometer stopped every plan for a week; a sensor that
+reports on change read as stale whenever nothing changed; corrupt frames
+from one device broke the segment for hours. Each fix in the integration
+(hold a value, plan on a quorum of rooms, learn their offsets) carried a
+cliff of its own, and the quorum's, reached 27 days after the thermometer
+died, ran the filter with no room measurement at all for a day and a half.
+It estimated the house 20 K warm and planned on it, because the gate
+tested inputs' ages and counts, not what the estimate knew. The fix is in
+esther, once, not in each integration.
+
+**A recursive filter with persisted state.**
+
+- `LiveFilter` holds the posterior (mean, covariance), its time, the model
+  version and the last value of each input. Each call advances it from its
+  time to `now` on the identification grid: per step a prediction, then an
+  update with each measurement present. A gap is a run of predictions with
+  the covariance growing; there are no segments, no minimum length and no
+  "newest segment" rule.
+- Its state round-trips through JSON as a plan does (§9.2), so the
+  integration stores it with the plan and a restart resumes it. With no
+  stored state, a stored state older than `bootstrap_after` (house setting,
+  default 24 h), or another model version, it **bootstraps**: the same
+  filter, run from the prior over the last `bootstrap_window` (default
+  24 h) of history, under the same rules.
+- Only steps that have ended by `now` are read (M5a's convention, kept).
+
+**Every sensor its own measurement.**
+
+- A node MAY be observed by several sensors, each `y_i = x + b_i + v_i`
+  with its own offset `b_i` and noise `sigma_v_i`, fitted (§6.2) with
+  `Σ b_i = 0` over the node's sensors: the node **is** their mean, so a
+  comfort band written on the mean (§4.5.7) means what it meant.
+- A missing sensor is skipped at its step (R is diagonal, §4.3); the others
+  still update the node, with their offsets. No mean is taken outside the
+  filter, no quorum, no offsets learned live. A node with no sensor left
+  runs on prediction, and its sd says so.
+- The house file keeps the aggregate form (one measurement, the mean) for
+  fits that want it; live, the per-sensor form is the one that degrades
+  gracefully, and a house that plans live SHOULD use it. Changing the form
+  is a re-fit.
+
+**Every input a fallback chain.** Per input, in the house file
+(`[live.input.<name>]`), tried in order:
+
+1. **live**: a value inside its step;
+2. **held**: the last value, while the signal's liveness (§9.1) says the
+   source is up, at any age; with no liveness, up to `hold` (default the
+   dataset tolerance, §6.1);
+3. **forecast** or **profile**: a forecaster's value for the step (§7),
+   e.g. the outdoor temperature from the weather forecast, irradiance from
+   its learned profile, a device's on-fraction from its last command;
+4. **default**: a value in the house file (for a modulation, the fit's
+   mean on-fraction).
+
+Masked samples (§6.1: implausible, stuck, a frame the integration marks
+frozen) are missing and take the same chain. A step taken below rung 1
+carries the input's uncertainty `sigma_d` at that rung (house setting per
+input and rung; rung 4 defaults to half the input's range), added to the
+step's process noise as `E diag(sigma_d²) Eᵀ` (treated as white over the
+step: a simplification that is conservative for a short gap and optimistic
+for a long one, §12 item 7). An input never ends a run and never refuses.
+
+**The gate is the estimate, not its inputs.** A plan is made unless:
+
+- **too uncertain**: a node the planner's constraints or objective read
+  (the comfort node, the hot-water node) has sd above `max_sd` (house
+  setting per node; default 0.5 K for a zone, 3 K for a tank node); or
+- **inconsistent**: the normalised innovation squared, summed over the last
+  `nis_window` (default 6 h) of updates, exceeds its χ² bound at 0.1 %: the
+  measurements disagree with the model more than its noise allows (a
+  sensor offset that moved, a heat source the model does not see, a
+  diverged state). The reason names the worst sensor.
+
+**A degraded plan is published and says so.** The Plan carries `degraded`:
+per input below rung 1, its rung and age; per sensor missing, its age; and
+the state sd at plan time. A planner MAY spend the uncertainty: the comfort
+band's lower edge is raised by `comfort_k × sd` of its node at plan time
+(house setting, default 0, i.e. off). Executors decide per actuator whether
+they act on a degraded plan (§9.2), as they do on an advisory one.
+
+**Forecasts follow the same rule.** §7 already fills past a forecast's end
+(weather held, prices from the time-of-week profile, both flagged
+estimated). Live, an issue older than its maximum age is a fallback to the
+profile, flagged, not a refusal; a published horizon shorter than the plan's
+is normal (prices are published once a day) and never a refusal.
 
 ---
 
@@ -968,7 +1074,9 @@ stove's schedule is its next burn: start with level, level changes, stop.
   published. Executors fall back (§9.2).
 - **Inputs stale** (a forecast older than its maximum age, a required
   measurement silent): no plan. v0's staleness gate, kept, and made explicit
-  per input.
+  per input. *Superseded by M5b (§6.7):* a stale input or forecast takes its
+  fallback and the plan is **degraded**; no plan only when the estimate is
+  too uncertain or inconsistent.
 - **Model not accepted** (no fit has passed the gate): planning runs in
   **advisory mode** — plans are published, marked advisory, and executors MUST
   NOT act on them. *As built:* every command of an advisory plan carries
@@ -980,7 +1088,9 @@ stove's schedule is its next burn: start with level, level changes, stop.
 - *As built (M5a):* a **state estimate** that cannot be made is no plan
   either: `estimate_state` refuses (`StateError`, with a reason) when the
   window holds no usable data, when its newest usable step is older than
-  `max_age`, or when the segment it ends is shorter than `min_steps`. A
+  `max_age`, or when the segment it ends is shorter than `min_steps`
+  (*superseded by M5b, §6.7:* `LiveFilter` refuses only on `max_sd` and the
+  innovation test). A
   **model file** fitted for another house, or edited after it was written,
   is refused on load (`ModelFileError`); one whose gate refused loads, and
   plans from it are advisory.
@@ -1001,7 +1111,11 @@ homeostat unit — owns:
   file and sealed archives) merged on the series key, opened read-only —
   `mode=ro`, or `immutable` where the caller accepts that a concurrent write
   can surface as an error or a torn read.
-- **Live measurements** by signal name, with their age.
+- **Live measurements** by signal name, with their age, and, where the
+  source has one, its **liveness** (up / down / unknown). A signal that
+  reports on change is silent when nothing changes; only liveness tells that
+  from a dead source, so esther holds such a value at any age while its
+  source is up (§6.7) and does not infer liveness from age.
 - **Forecast sources** (raw forecasts with issue times) for esther's
   forecasters.
 - **Presence**, manual overrides, and the policy predicate inputs.
@@ -1019,6 +1133,11 @@ esther:
 
 The asymmetry is deliberate: for a heat pump silence is safe, for a lit stove it
 is not, so the stove's stop is part of the start.
+
+*M5b (§6.7):* each executor has a setting for **degraded** plans: act, act
+only on some degradations (e.g. not with its own device's inputs held), or
+treat the plan as stale. The default is to treat a degraded plan as stale,
+so a degradation can only ever fall back to the device's own rules.
 
 *As built (M5a):* three library pieces a live integration needs, so that it
 plans from a stored fit, a live state estimate and the previous plan:
@@ -1039,7 +1158,8 @@ plans from a stored fit, a live state estimate and the previous plan:
   the version from it; `load_planner(house_path, model_path)` reads both
   files and checks one against the other. The hash is of the text: any
   edit to the house file, a comment included, asks for a new file.
-- **The live state estimate** (§6.6; `esther.identify.estimate_state`):
+- **The live state estimate** (§6.6; `esther.identify.estimate_state`;
+  *superseded by M5b's `LiveFilter`, §6.7, kept as its bootstrap*):
   the identification filter, unchanged, over `[now − window, now]` of a
   frame on the identification grid, segmented as the fit segments
   (`IdData.from_frame`, gaps end segments, `optional` measurements as in
@@ -1060,7 +1180,8 @@ plans from a stored fit, a live state estimate and the previous plan:
 ### 9.3 What esther publishes
 
 The Plan: decisions and predicted trajectories over the horizon, the current
-state estimate (including unmeasured nodes), the model version, the fit's
+state estimate (including unmeasured nodes) and its sd, what it was degraded
+by (§6.7), the model version, the fit's
 validation metrics, provenance of every forecast used, and the mode (active or
 advisory). The integration layer records all of it, so that every plan can be
 compared with what happened.
@@ -1115,6 +1236,31 @@ Live, advisory mode: plans published and recorded, nothing acted on. Exit
 criterion per actuator: two weeks of shadow with the 24 h prediction error
 inside the acceptance gate and no plan the owner judges unreasonable.
 
+*M5b:* the **24 h prediction error** is the gate's quantity (§6.5), live:
+the model run open-loop for 24 h from the estimate at each plan, on the
+inputs that then **happened** (recorded measurements and actions, the
+forecasts issued then), against what was measured. A plan's own trajectory
+assumes esther's decisions; while another controller runs the house it
+mixes model error with the difference in actions and is not this number.
+Both are published; only the first gates. And **coverage**: a plan (planned,
+flagged or degraded) in at least 95 % of rounds, every refusal with its
+reason.
+
+The robustness of §6.7 is verified before shadow, synthetically (the
+positive control, §10.1, extended): on data the model simulated,
+
+- one sensor of a node removed for longer than any window: the estimate
+  stays inside its sd of the truth, and the sd does not grow;
+- every sensor of a node removed: the sd grows, crosses `max_sd`, and
+  plans stop, with that reason;
+- an input removed: each rung of its chain is taken in turn, the sd grows
+  with the rung, no refusal;
+- an unmodelled heat input or a moved sensor offset: the innovation test
+  refuses within `nis_window`;
+
+and on a recorded outage, replayed: plans continue through it, degraded,
+or stop on the sd with the reason.
+
 ### 10.4 Evaluation of savings
 
 Alternating days (or alternating 48 h blocks) between esther and the incumbent
@@ -1133,6 +1279,7 @@ confidence interval; the winter is long enough for an answer.
 | **M3** | Tank components, draw detection, source components, reference-plant wrappers; fit on real data | draw detector validated on labelled draws |
 | **M4** | Forecasters; planner (MILP) with all constraints; actuation translators; backtest harness | backtest over ≥ 4 weeks runs and scores |
 | **M5** | Integration (outside esther): integration unit, executors with fallbacks; shadow | §10.3 exit, per actuator |
+| **M5b** | Live robustness (§6.7): `LiveFilter` with persisted state, per-sensor measurements, input fallback chains, the sd and innovation gate, degraded plans; the live 24 h error of §10.3 | the synthetic outage tests of §10.3 pass; a re-fit with per-sensor measurements accepted by the gate; then the §10.3 shadow restarted |
 | **M6** | Cutover per actuator: supply temperature → tank mode → stove; alternating-day evaluation | owner's decision per actuator |
 | **M7** | Scheduled re-fit with acceptance gate | first automatic re-fit accepted or refused with a report |
 
@@ -1160,6 +1307,14 @@ confidence interval; the winter is long enough for an answer.
    *M3:* the validation refuses below 3 (a setting); the number that makes the
    detector trusted is still open, and no house has labels yet.
 6. **Evaluation length.** How many alternating blocks give a useful interval.
+7. **Input uncertainty as white noise** (§6.7). A held or forecast input is
+   wrong in a correlated way (a forecast's bias lasts hours), which white
+   noise understates over a long gap. The alternative is a bias state per
+   degraded input in the filter. M5b starts white; the outage replays say
+   whether the sd it reports is honest (the truth inside ±2 sd about 95 %
+   of the time).
+8. **`max_sd` and `nis_window`.** The defaults are guesses; set from the
+   replays, per house.
 
 ---
 
