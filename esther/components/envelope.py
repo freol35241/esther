@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ..core.component import Component, Port, String
-from ..core.model import Capacity, Conductance, Measurement, Noise
+from ..core.component import Boolean, Component, Port, String
+from ..core.model import Capacity, Conductance, MeanReference, Measurement, Noise
 from ..core.params import LogNormal, Normal, Param
 from ..core.units import CONDUCTANCE, HEAT_CAPACITY, TEMPERATURE, VOLUME_FLOW
 
@@ -39,9 +39,24 @@ class Zone(Component):
     ``signal`` names the zone's reference sensor: it defines the zone
     temperature (no bias). Further sensors on the same node are
     :class:`Sensor` components, each with its own bias.
+
+    With ``mean_of_sensors = true`` there is no reference sensor: the zone
+    is the mean of its :class:`Sensor` components (at least two), whose
+    biases sum to zero (spec §6.7). Live, a missing sensor then takes no
+    definition with it: the others still measure the zone, each through its
+    own bias.
     """
 
-    fields = (String("signal", required=False, doc="the zone's reference temperature sensor"),)
+    fields = (
+        String("signal", required=False, doc="the zone's reference temperature sensor"),
+        Boolean("mean_of_sensors", required=False, default=False, doc="the zone is its sensors' mean"),
+    )
+
+    def check(self) -> list[tuple[str | None, str]]:
+        if self.config.get("mean_of_sensors") and self.config.get("signal"):
+            return [("mean_of_sensors", "a zone that is its sensors' mean has no reference signal")]
+        return []
+
     params = (
         Param("C", HEAT_CAPACITY, LogNormal(5e6, 2.0), (1e5, 1e9), description="air and furnishings"),
         _sigma_w(0.1),
@@ -62,6 +77,8 @@ class Zone(Component):
         terms: list = [Capacity(self.name, p["C"]), Noise(self.name, p["sigma_w"])]
         if self.config.get("signal"):
             terms.append(Measurement(self.config["signal"], self.name, p["sigma_v"]))
+        if self.config.get("mean_of_sensors"):
+            terms.append(MeanReference(self.name))
         return terms
 
 

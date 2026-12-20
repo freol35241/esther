@@ -58,6 +58,7 @@ __all__ = [
     "Harmonic",
     "LinearModel",
     "Matrices",
+    "MeanReference",
     "Measurement",
     "ModelError",
     "Noise",
@@ -209,7 +210,19 @@ class Measurement:
     bias: float = 0.0
 
 
-Term = Capacity | Conductance | Transfer | Gain | Decision | Noise | Measurement
+@dataclass(frozen=True)
+class MeanReference:
+    """``node`` is the mean of its sensors (spec §6.7): their biases are
+    centred, ``c_i − mean(c)``, so they sum to zero. The node's level is then
+    defined by all its sensors together rather than by one reference sensor,
+    and a missing sensor removes no definition. A common shift of the biases
+    leaves the likelihood unchanged; the biases' priors (centred on zero)
+    pick the solution."""
+
+    node: str
+
+
+Term = Capacity | Conductance | Transfer | Gain | Decision | Noise | Measurement | MeanReference
 
 
 # -- the model --------------------------------------------------------------
@@ -390,6 +403,10 @@ class LinearModel:
                 H[o, si[t.node]] = 1.0
                 c[o] = t.bias
                 r[o] = t.sigma**2
+        for _, t in terms:
+            if isinstance(t, MeanReference):
+                rows = H[:, si[t.node]] == 1.0
+                c[rows] -= c[rows].mean()
         return Matrices(A=A, E=E, B=B, Qc=Qc, H=H, c=c, R=np.diag(r))
 
     # -- data --------------------------------------------------------------
@@ -522,6 +539,8 @@ def compose(
             raise ModelError(f"{cname!r}: {what} {n!r} is not a node in this model{hint}")
 
     adj: dict[str, set[str]] = {s: set() for s in states}
+    measured: dict[str, list[str]] = {}
+    mean_ref: dict[str, str] = {}
     for cname, t in terms:
         if isinstance(t, Conductance):
             node(cname, t.a, "node")
@@ -583,6 +602,16 @@ def compose(
             if t.signal in outputs:
                 raise ModelError(f"{cname!r}: signal {t.signal!r} is already a measurement")
             outputs.append(t.signal)
+            measured.setdefault(t.node, []).append(t.signal)
+        elif isinstance(t, MeanReference):
+            node(cname, t.node, "node")
+            mean_ref[t.node] = cname
+    for n, cname in mean_ref.items():
+        if len(measured.get(n, [])) < 2:
+            raise ModelError(
+                f"{cname!r}: node {n!r} is the mean of its sensors, but has "
+                f"{len(measured.get(n, []))}; it needs at least two"
+            )
     # Every state needs a conductance path to a boundary (§4.4).
     seen = {s for s in states if "<boundary>" in adj[s]}
     frontier = list(seen)

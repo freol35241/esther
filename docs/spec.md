@@ -823,15 +823,16 @@ Masked samples (§6.1: implausible, stuck, a frame the integration marks
 frozen) are missing and take the same chain. A step taken below rung 1
 carries the input's uncertainty `sigma_d` at that rung (house setting per
 input and rung; rung 4 defaults to half the input's range), added to the
-step's process noise as `E diag(sigma_d²) Eᵀ` (treated as white over the
-step: a simplification that is conservative for a short gap and optimistic
-for a long one, §12 item 7). An input never ends a run and never refuses.
+step's process noise as `Gd diag(sigma_d²) Gdᵀ`: the input's error held over
+the step (zero-order hold, as the input is) and independent between steps,
+a simplification that is honest for a short gap and optimistic for a long
+one (§12 item 7). An input never ends a run and never refuses.
 
 **The gate is the estimate, not its inputs.** A plan is made unless:
 
 - **too uncertain**: a node the planner's constraints or objective read
   (the comfort node, the hot-water node) has sd above `max_sd` (house
-  setting per node; default 0.5 K for a zone, 3 K for a tank node); or
+  setting per node, see below); or
 - **inconsistent**: the normalised innovation squared, summed over the last
   `nis_window` (default 6 h) of updates, exceeds its χ² bound at 0.1 %: the
   measurements disagree with the model more than its noise allows (a
@@ -845,11 +846,48 @@ band's lower edge is raised by `comfort_k × sd` of its node at plan time
 (house setting, default 0, i.e. off). Executors decide per actuator whether
 they act on a degraded plan (§9.2), as they do on an advisory one.
 
+**An sd is the model's own uncertainty.** A stable zone driven by known
+inputs, with a small fitted `sigma_w`, stays predictable for a long time
+without its sensors (synthetically: 0.02 K measured, about 0.05 K after
+8 h blind, and levelling off). So `max_sd` is set against the sd the node
+has **while measured**, not as an absolute: a node whose process noise is
+small or pinned will not cross an absolute bound before it is wrong. The
+innovation test cannot help a node with no sensor left; the sd is all
+there is.
+
 **Forecasts follow the same rule.** §7 already fills past a forecast's end
 (weather held, prices from the time-of-week profile, both flagged
 estimated). Live, an issue older than its maximum age is a fallback to the
 profile, flagged, not a refusal; a published horizon shorter than the plan's
 is normal (prices are published once a day) and never a refusal.
+
+*As built (M5b, library):*
+
+- `esther.identify.LiveFilter(model, theta, step, version, LiveOptions)`;
+  `advance(state, frame, now, liveness=, fallback=)` returns the new
+  `LiveState` (`to_json`/`from_json`, never mutated in place) and a
+  `LiveEstimate`: a `StateEstimate` with `degraded`, `nis` and `refusal`
+  (None, or the reasons: `too uncertain: <state> sd …`, `inconsistent: NIS
+  …, worst <sensor>`). A refusal is a field, not an exception; `LiveError`
+  is only for a filter that cannot run at all (an input with no value on
+  any rung and no default; nothing to bootstrap from).
+- The bootstrap starts at the first step in its window where every input
+  without a default has a value. On complete data the bootstrapped filter
+  equals `estimate_state` over the same window to 1e-9, and many short
+  calls through JSON equal one long one (the positive controls).
+- Rungs: `InputRule(hold, sigma_held, sigma_fallback, sigma_default,
+  default, range)`. Without a `default` the last value ever seen is rung 4.
+  A modulation takes the chain too; its rung is reported but adds no noise
+  (it scales `A`, which additive noise cannot express).
+- The zone as its sensors' mean: `Zone` with `mean_of_sensors = true` and
+  no `signal`, and a `Sensor` component per signal (at least two); a new
+  term `MeanReference` centres their biases in `c`.
+- `open_loop_error(model, theta, frame, start, step, hours=24)`: §10.3's
+  quantity, per measurement and per measured state (over its sensors).
+- **Not in the library:** the comfort margin `comfort_k` (a MAY; off by
+  default), and `degraded` on the `Plan` itself: the integration publishes
+  the estimate's `degraded` and `refusal` beside the plan. The executors'
+  setting for degraded plans is M6's, in the integration.
 
 ---
 
@@ -1313,8 +1351,9 @@ confidence interval; the winter is long enough for an answer.
    degraded input in the filter. M5b starts white; the outage replays say
    whether the sd it reports is honest (the truth inside ±2 sd about 95 %
    of the time).
-8. **`max_sd` and `nis_window`.** The defaults are guesses; set from the
-   replays, per house.
+8. **`max_sd` and `nis_window`.** No library default for `max_sd`: set per
+   house against the sd the node has while measured (§6.7), from the
+   replays. `nis_window` defaults to 6 h.
 
 ---
 

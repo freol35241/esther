@@ -8,7 +8,9 @@
   and the §6.5 gate; :func:`report_markdown` writes them up.
 - :func:`simulate` — synthetic data from a model (§10.1).
 - :func:`estimate_state` — the live state estimate: the filter over a
-  recent window (§6.6).
+  recent window (§6.6); :class:`LiveFilter` — live operation, recursive,
+  degrading instead of refusing (§6.7), and :func:`open_loop_error`, the
+  gate's 24 h quantity live (§10.3).
 - :class:`FittedModel`, :func:`save_model`, :func:`load_model` — a fit as
   the file a live planner loads (§9).
 - :func:`detect_draws`, :func:`fit_with_draws`, :func:`validate_draws` —
@@ -28,6 +30,7 @@ from .draws import (
 )
 from .fit import FitOptions, FitResult, fit
 from .kalman import FilterOptions, kalman, open_loop, prepare
+from .live import InputRule, LiveError, LiveEstimate, LiveFilter, LiveOptions, LiveState, open_loop_error
 from .model_file import (
     FittedModel,
     ModelFileError,
@@ -53,6 +56,12 @@ __all__ = [
     "FittedModel",
     "GateDecision",
     "IdData",
+    "InputRule",
+    "LiveError",
+    "LiveEstimate",
+    "LiveFilter",
+    "LiveOptions",
+    "LiveState",
     "ModelFileError",
     "StateError",
     "StateEstimate",
@@ -73,6 +82,7 @@ __all__ = [
     "load_model",
     "model_version",
     "open_loop",
+    "open_loop_error",
     "prepare",
     "report_markdown",
     "save_model",
