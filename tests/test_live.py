@@ -13,7 +13,9 @@ could have failed:
 - an input removed: each rung of its chain in turn, no refusal, the sd grows
   with the rung;
 - an unmodelled heat input: the innovation test refuses; the control
-  without it does not.
+  without it does not;
+- one room wandering slowly about the house (an hour warm, an hour cool):
+  the test, which is per state, does not refuse; a per-sensor test would.
 """
 
 from __future__ import annotations
@@ -307,7 +309,7 @@ def test_unmodelled_heat_is_inconsistent(single_house):
     lf = LiveFilter(m, SINGLE, STEP, "v1", LiveOptions(nis_window=6 * HOUR))
     _, bad = lf.advance(None, biased[biased.index < now], now)
     _, good = lf.advance(None, sim[sim.index < now], now)
-    assert bad.refused and "inconsistent" in bad.refusal and "t_in" in bad.refusal
+    assert bad.refused and "inconsistent" in bad.refusal and "worst zone" in bad.refusal
     assert not good.refused and good.nis["sum"] < good.nis["bound"]
 
 
@@ -324,3 +326,49 @@ def test_open_loop_error_scores_the_model_not_the_plan(mean_house):
     assert right["state:zone"] < 0.5
     assert wrong["state:zone"] > 3 * right["state:zone"]
     assert set(right) == {"t1", "t2", "t3", "state:zone"}
+
+
+def test_a_room_wandering_about_its_state_is_not_inconsistent(mean_house):
+    # Rooms wander about the house's mean: one an hour warm while another is
+    # cool, the mean unchanged (an AR(1) with a 2 h time constant, sd 0.6 K,
+    # added to t1 and taken from t2), against a declared white noise of
+    # 0.35 K -- the reference plant's winter, against a fit on its autumn.
+    # Per state the fused innovation does not see it: the house is where the
+    # model says. Per sensor (the control: the same filter, the innovation
+    # tested per sensor, as first built) it refuses.
+    m, sim = mean_house
+    rng = np.random.default_rng(5)
+    n, a = len(sim), np.exp(-STEP / (2 * HOUR))
+    w = np.zeros(n)
+    for k in range(1, n):
+        w[k] = a * w[k - 1] + rng.normal(0.0, 0.6 * np.sqrt(1 - a * a))
+    wander = sim.copy()
+    wander["t1"] = sim["t1"] + w
+    wander["t2"] = sim["t2"] - w
+    theta = {**TRUTH, "s1.sigma_v": 0.35, "s2.sigma_v": 0.35, "s3.sigma_v": 0.35}
+    now = sim.index[0] + pd.Timedelta(days=3)
+    lf = LiveFilter(m, theta, STEP, "v1", LiveOptions(nis_window=6 * HOUR))
+    _, est = lf.advance(None, wander[wander.index < now], now)
+    assert not est.refused, est.refusal
+    assert est.nis["worst"] == "zone"
+    # the control: the SAME filter with the innovation tested per sensor (the
+    # first M5b build) refuses on the same data
+    def per_sensor(self, st, row, t):
+        x, P = st.x, st.P
+        c, R = self.M.c, np.diag(self.M.R)
+        for o, sig in enumerate(self.outputs):
+            y = row.get(sig, np.nan)
+            if not np.isfinite(y):
+                continue
+            j = self.obs_node[o]
+            e, v = float(y) - x[j] - c[o], P[j, j] + R[o]
+            K = P[:, j] / v
+            x, P = x + K * e, P - np.outer(K, P[j])
+            st.nis.append((t, sig, e * e / v))
+            st.seen[sig] = t
+        st.x, st.P = x, 0.5 * (P + P.T)
+
+    ctl = LiveFilter(m, theta, STEP, "v1", LiveOptions(nis_window=6 * HOUR))
+    ctl._update = per_sensor.__get__(ctl)
+    _, ctl_est = ctl.advance(None, wander[wander.index < now], now)
+    assert ctl_est.refused and ("worst t1" in ctl_est.refusal or "worst t2" in ctl_est.refusal)

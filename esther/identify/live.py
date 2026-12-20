@@ -27,7 +27,14 @@ from its time to ``now`` on the identification grid:
   additive noise cannot express;
 - after the last step, the **gate**: the sd of each node in ``max_sd`` is
   within its bound, and the normalised innovations squared over
-  ``nis_window`` are inside their χ² bound at ``nis_alpha``.
+  ``nis_window`` are inside their χ² bound at ``nis_alpha``. The innovation
+  tested is **per measured state**: its sensors' precision-weighted mean
+  against the predicted state, before the step's update (the same fusion
+  the identification filter uses). A sensor's own slow wander about its
+  state — a room warmer for an hour — is not a disagreement between the
+  model and the house; per sensor, it reads as one (the reference plant's
+  rooms: lag-1 h autocorrelation 0.8–0.9, and a per-sensor test refused most
+  rounds with all rooms present).
 
 It **bootstraps** — the same rules from the prior over ``bootstrap_window``
 of history — when it has no state, when the state is for another model
@@ -133,8 +140,8 @@ class LiveState:
     processed step; ``x``/``P`` are after its update. ``inputs`` are that
     step's resolved inputs (value, rung) — they drive the next prediction.
     ``last`` is each input's last live value and its step; ``seen`` each
-    measurement's last step present; ``nis`` the recent innovations,
-    ``(step, signal, e²/v)``."""
+    measurement's last step present; ``nis`` the recent innovations per
+    measured state, ``(step, state, e²/v)``."""
 
     version: str
     time: pd.Timestamp
@@ -194,7 +201,8 @@ class LiveEstimate(StateEstimate):
     ``{"rung": ..., "age_s": seconds since its last live value or None}``;
     per measurement missing at it, ``{"rung": "missing", "age_s": ...}``.
     ``nis``: ``{"sum", "dof", "bound", "worst", "worst_mean"}`` over the
-    window. ``refusal``: None, or why no plan should start from this."""
+    window, ``worst`` the measured state with the largest mean.
+    ``refusal``: None, or why no plan should start from this."""
 
     degraded: dict[str, dict] = field(default_factory=dict)
     nis: dict = field(default_factory=dict)
@@ -309,17 +317,29 @@ class LiveFilter:
             return
         x, P = st.x, st.P
         c, R = self.M.c, np.diag(self.M.R)
+        present = []
         for o, sig in enumerate(self.outputs):
             y = row.get(sig, np.nan)
-            if y is None or not np.isfinite(y):
-                continue
+            if y is not None and np.isfinite(y):
+                present.append((o, sig, float(y)))
+        # the consistency test's innovation, per measured state, before the
+        # update: the sensors' precision-weighted mean against the prediction
+        by_state: dict[int, list[tuple[float, float]]] = {}
+        for o, _, y in present:
+            by_state.setdefault(int(self.obs_node[o]), []).append((y - c[o], 1.0 / R[o]))
+        for j, ys in by_state.items():
+            w = sum(wi for _, wi in ys)
+            e = sum(yi * wi for yi, wi in ys) / w - x[j]
+            v = P[j, j] + 1.0 / w
+            st.nis.append((t, self.states[j], e * e / v))
+        # the update, one sensor at a time (R is diagonal: the same posterior)
+        for o, sig, y in present:
             j = self.obs_node[o]
-            e = float(y) - x[j] - c[o]
+            e = y - x[j] - c[o]
             v = P[j, j] + R[o]
             K = P[:, j] / v
             x = x + K * e
             P = P - np.outer(K, P[j])
-            st.nis.append((t, sig, e * e / v))
             st.seen[sig] = t
         st.x, st.P = x, 0.5 * (P + P.T)
 
