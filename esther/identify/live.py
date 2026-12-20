@@ -119,13 +119,17 @@ class LiveOptions:
     """``rules``: per input or modulation signal (unlisted: ``InputRule()``).
     ``max_sd``: per state, the largest sd (K) a plan may start from; states
     not listed are not gated. ``nis_window`` (s) and ``nis_alpha``: the
-    consistency test. ``bootstrap_window`` and ``bootstrap_after`` (s): see
+    consistency test; ``nis_states``: the measured states it gates on (None:
+    every one). A state left out is still reported in ``nis["mean"]``: a
+    plant whose model is known to be poor for one state (its open-loop error
+    says so) need not stop planning the others on it. ``bootstrap_window`` and ``bootstrap_after`` (s): see
     the module. ``prior``: the bootstrap's initial-state sds."""
 
     rules: Mapping[str, InputRule] = field(default_factory=dict)
     max_sd: Mapping[str, float] = field(default_factory=dict)
     nis_window: float = 6 * 3600.0
     nis_alpha: float = 1e-3
+    nis_states: tuple[str, ...] | None = None
     bootstrap_window: float = 86400.0
     bootstrap_after: float = 86400.0
     prior: FilterOptions = field(default_factory=FilterOptions)
@@ -200,8 +204,10 @@ class LiveEstimate(StateEstimate):
     ``degraded``: per input or modulation not live at the newest step,
     ``{"rung": ..., "age_s": seconds since its last live value or None}``;
     per measurement missing at it, ``{"rung": "missing", "age_s": ...}``.
-    ``nis``: ``{"sum", "dof", "bound", "worst", "worst_mean"}`` over the
-    window, ``worst`` the measured state with the largest mean.
+    ``nis``: ``{"sum", "dof", "bound", "worst", "worst_mean", "mean"}`` over
+    the window: the sum, its count and χ² bound over the gated states,
+    ``worst`` the gated state with the largest mean, ``mean`` every measured
+    state's mean (gated or not).
     ``refusal``: None, or why no plan should start from this."""
 
     degraded: dict[str, dict] = field(default_factory=dict)
@@ -248,6 +254,10 @@ class LiveFilter:
         unknown = [s for s in self.opts.max_sd if s not in self.states]
         if unknown:
             raise KeyError(f"max_sd names no state: {', '.join(unknown)}")
+        measured = {self.states[j] for j in self.obs_node}
+        unknown = [s for s in self.opts.nis_states or () if s not in measured]
+        if unknown:
+            raise KeyError(f"nis_states names no measured state: {', '.join(unknown)}")
 
     # -- the model on one step ----------------------------------------------
     def _system(self, mods: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -482,19 +492,21 @@ class LiveFilter:
                     "age_s": (st.time - seen).total_seconds() if seen else None,
                 }
         # the consistency test (§6.7)
-        tot = float(sum(v for _, _, v in st.nis))
-        dof = len(st.nis)
         per: dict[str, list[float]] = {}
         for _, sig, v in st.nis:
             per.setdefault(sig, []).append(v)
-        worst = max(per, key=lambda k: float(np.mean(per[k]))) if per else None
-        bound = float(chi2.ppf(1.0 - self.opts.nis_alpha, dof)) if dof else math.inf
+        gated = {k: v for k, v in per.items() if self.opts.nis_states is None or k in self.opts.nis_states}
+        tot = float(sum(sum(v) for v in gated.values()))
+        dof = sum(len(v) for v in gated.values())
+        worst = max(gated, key=lambda k: float(np.mean(gated[k]))) if gated else None
+        bound = float(chi2.isf(self.opts.nis_alpha, dof)) if dof else math.inf
         nis = {
             "sum": tot,
             "dof": dof,
             "bound": bound,
             "worst": worst,
             "worst_mean": float(np.mean(per[worst])) if worst else None,
+            "mean": {k: float(np.mean(v)) for k, v in per.items()},
         }
         reasons = []
         for s, lim in self.opts.max_sd.items():

@@ -837,7 +837,16 @@ one (§12 item 7). An input never ends a run and never refuses.
   `nis_window` (default 6 h) of updates, exceeds its χ² bound at 0.1 %: the
   measurements disagree with the model more than its noise allows (a
   sensor offset that moved, a heat source the model does not see, a
-  diverged state). The reason names the worst sensor.
+  diverged state). The innovation is **per measured state** — its sensors'
+  precision-weighted mean against the prediction — not per sensor: a room
+  wandering about the house mean for an hour is not the model being wrong,
+  and a per-sensor test, replayed on the reference plant's rooms (lag-1 h
+  autocorrelation 0.8–0.9), refused most rounds with all of them present.
+  The reason names the worst state. The house setting `nis_states` limits
+  the gate to some measured states; the rest are still reported. It is for
+  a state whose model is known to be poor — the reference plant's tank,
+  24 h open-loop error 9–27 K before its re-fit, which made 88 % of the
+  replay's refusals — so that it does not stop the house being planned.
 
 **A degraded plan is published and says so.** The Plan carries `degraded`:
 per input below rung 1, its rung and age; per sensor missing, its age; and
@@ -1353,7 +1362,8 @@ confidence interval; the winter is long enough for an answer.
    of the time).
 8. **`max_sd` and `nis_window`.** No library default for `max_sd`: set per
    house against the sd the node has while measured (§6.7), from the
-   replays. `nis_window` defaults to 6 h.
+   replays. `nis_window` defaults to 6 h; `nis_states` to every measured
+   state.
 
 ---
 

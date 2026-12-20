@@ -312,6 +312,18 @@ def test_unmodelled_heat_is_inconsistent(single_house):
     assert bad.refused and "inconsistent" in bad.refusal and "worst zone" in bad.refusal
     assert not good.refused and good.nis["sum"] < good.nis["bound"]
 
+    # Leaving the state out of the gate: not refused, and still reported. The
+    # control is the same filter gating on it, above.
+    lf_off = LiveFilter(m, SINGLE, STEP, "v1", LiveOptions(nis_window=6 * HOUR, nis_states=()))
+    _, off = lf_off.advance(None, biased[biased.index < now], now)
+    assert not off.refused and off.nis["dof"] == 0
+    assert off.nis["mean"]["zone"] == pytest.approx(bad.nis["mean"]["zone"])
+    _, on = LiveFilter(m, SINGLE, STEP, "v1", LiveOptions(nis_window=6 * HOUR, nis_states=("zone",))).advance(
+        None, biased[biased.index < now], now)
+    assert on.refused and on.nis["sum"] == pytest.approx(bad.nis["sum"])
+    with pytest.raises(KeyError, match="nis_states names no measured state: mass"):
+        LiveFilter(m, SINGLE, STEP, "v1", LiveOptions(nis_states=("mass",)))
+
 
 # -- the live 24 h error (§10.3) ----------------------------------------------
 
